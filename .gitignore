@@ -1,0 +1,17 @@
+node_modules/
+*.log
+.DS_Store
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+.envrc
+*.key
+*.pem
+*.p12
+
+# Build artifacts
+*.js
+*.js.map
+*.d.ts
