@@ -2,7 +2,7 @@
   "name": "pi-signoz",
   "version": "0.1.0",
   "description": "Emit pi agent telemetry as OpenTelemetry GenAI spans to SigNoz.",
-  "keywords": ["pi", "pi-coding-agent", "signoz", "opentelemetry", "otlp", "genai", "observability"],
+  "keywords": ["pi-package", "pi", "pi-coding-agent", "signoz", "opentelemetry", "otlp", "genai", "observability"],
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -11,6 +11,9 @@
     ".": "./index.ts",
     "./tracer": "./tracer.ts",
     "./genai": "./genai.ts"
+  },
+  "pi": {
+    "extensions": ["./index.ts"]
   },
   "files": ["index.ts", "tracer.ts", "genai.ts", "README.md"]
 }
