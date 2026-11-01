@@ -13,6 +13,9 @@
  * Config (env, PI_ prefix also accepted):
  *   SIGNOZ_ENABLE                  default true
  *   OTEL_EXPORTER_OTLP_ENDPOINT    default http://localhost:4318 (OTel canonical collector port)
+ *                                  Leaving it unset is LOUD: the default only works
+ *                                  with a local collector, so pi-signoz warns at
+ *                                  session start and escalates export failures.
  *   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT  overrides endpoint fully
  *   OTEL_EXPORTER_OTLP_HEADERS     "k=v,k2=v2" (ingestion key if you add one)
  *   OTEL_SERVICE_NAME              default pi-coding-agent
@@ -30,7 +33,10 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@e
 import { genAiSystem, mapFinishReason } from "./genai.js";
 import { Span, SpanKind, StatusCode, Tracer } from "./tracer.js";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
+
+/** Minimum gap between UI notifications about failing exports. */
+const FAILURE_NOTIFY_COOLDOWN_MS = 5 * 60_000;
 
 // ── config ──────────────────────────────────────────────────────────────────
 function env(key: string, fallback?: string): string | undefined {
@@ -67,12 +73,24 @@ function detectProjectName(cwd: string): string {
   return basename(cwd) || "pi-agent";
 }
 
-function resolveTracesEndpoint(): string {
-  let ep = env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") ?? env("OTEL_EXPORTER_OTLP_ENDPOINT") ?? "http://localhost:4318";
+/** Where the endpoint came from: an env var, or the built-in localhost default. */
+type EndpointSource = "traces_endpoint" | "endpoint" | "default";
+
+function resolveTracesEndpoint(): { url: string; source: EndpointSource } {
+  const traces = env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
+  const base = env("OTEL_EXPORTER_OTLP_ENDPOINT");
+  const source: EndpointSource = traces ? "traces_endpoint" : base ? "endpoint" : "default";
+  let ep = traces ?? base ?? "http://localhost:4318";
   if (!/\/v1\/(traces|metrics|logs)(\/|$|\?)/.test(ep)) {
     ep = ep.replace(/\/+$/, "") + "/v1/traces";
   }
-  return ep;
+  return { url: ep, source };
+}
+
+function endpointSourceLabel(source: EndpointSource): string {
+  if (source === "traces_endpoint") return "from OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
+  if (source === "endpoint") return "from OTEL_EXPORTER_OTLP_ENDPOINT";
+  return "DEFAULT — no endpoint configured";
 }
 
 function parseHeaders(): Record<string, string> {
@@ -127,8 +145,14 @@ export default function piSigNozExtension(pi: ExtensionAPI): void {
   // app's own telemetry collide in SigNoz; see pi-ui). Project is an attribute.
   const serviceName = env("OTEL_SERVICE_NAME") ?? "pi-coding-agent";
   const projectName = detectProjectName(process.cwd());
-  const endpoint = resolveTracesEndpoint();
+  const { url: endpoint, source: endpointSource } = resolveTracesEndpoint();
   const traceUi = (env("SIGNOZ_TRACE_UI") ?? "http://localhost:3301").replace(/\/+$/, "");
+
+  // Last session context, kept so the exporter (which has no UI of its own) can
+  // escalate failures where the operator will actually see them.
+  let uiCtx: ExtensionContext | undefined;
+  let warnedUnconfigured = false;
+  let lastFailureNotifyAt = 0;
 
   const tracer = enabled
     ? new Tracer({
@@ -148,7 +172,11 @@ export default function piSigNozExtension(pi: ExtensionAPI): void {
         retries: intEnv("SIGNOZ_EXPORT_RETRIES", 2),
         backoffMs: intEnv("SIGNOZ_EXPORT_BACKOFF_MS", 500),
         maxBackoffMs: intEnv("SIGNOZ_EXPORT_MAX_BACKOFF_MS", 5000),
-        onError: (e) => console.error(`[pi-signoz] export error: ${e instanceof Error ? e.message : String(e)}`),
+        onError: (e) => {
+          // stderr stays: it works in every mode (tui/rpc/print/json).
+          console.error(`[pi-signoz] export error: ${e instanceof Error ? e.message : String(e)}`);
+          escalateExportFailure();
+        },
       })
     : undefined;
 
@@ -166,6 +194,42 @@ export default function piSigNozExtension(pi: ExtensionAPI): void {
   const toolSpans = new Map<string, Span>();
   let compacted = false;
 
+  /**
+   * An unreachable endpoint used to be stderr-only, and stderr scrolls away in a
+   * TUI: a bad or absent OTEL_EXPORTER_OTLP_ENDPOINT lost a day of traces with no
+   * visible signal. Surface the first failure, then every 10th, in the UI too.
+   */
+  function escalateExportFailure(): void {
+    const t = tracer;
+    if (!t) return;
+    const n = t.consecutiveFailures;
+    if (n !== 1 && n % 10 !== 0) return;
+    const now = Date.now();
+    if (now - lastFailureNotifyAt < FAILURE_NOTIFY_COOLDOWN_MS) return;
+    lastFailureNotifyAt = now;
+    const message =
+      `pi-signoz: exports FAILING to ${endpoint} (${n} consecutive, ${t.spansDropped} spans dropped).` +
+      (endpointSource === "default" ? " No OTEL_EXPORTER_OTLP_ENDPOINT is set." : "") +
+      " See /signoz-status.";
+    console.error(`\n[pi-signoz] ${message}\n`);
+    if (uiCtx?.hasUI) uiCtx.ui.notify(message, "error");
+  }
+
+  /**
+   * The localhost:4318 default only helps when a collector is actually listening
+   * there, which is not the common case. Say so once per process instead of
+   * quietly black-holing spans into ECONNREFUSED.
+   */
+  function warnUnconfiguredEndpoint(ctx: ExtensionContext): void {
+    if (warnedUnconfigured) return;
+    warnedUnconfigured = true;
+    const message =
+      `No OTLP endpoint configured — exporting to ${endpoint} and dropping spans if nothing listens there. ` +
+      "Set OTEL_EXPORTER_OTLP_ENDPOINT, or disable with SIGNOZ_ENABLE=false.";
+    console.warn(`\n[pi-signoz] ${message}\n`);
+    if (ctx.hasUI) ctx.ui.notify(message, "warning");
+  }
+
   // ── commands (registered even when disabled, so /signoz-status reports) ──
   pi.registerCommand("signoz-status", {
     description: "Show pi-signoz telemetry runtime status",
@@ -173,15 +237,22 @@ export default function piSigNozExtension(pi: ExtensionAPI): void {
       const lines = [
         `enabled:        ${enabled ? "yes" : "no"}`,
         `service.name:   ${serviceName}`,
-        `endpoint:       ${endpoint}`,
+        `endpoint:       ${endpoint}  (${endpointSourceLabel(endpointSource)})`,
         `captureContent: ${captureContent ? "yes (prompts/completions)" : "no (metadata only)"}`,
         `conversationId: ${conversationId}`,
         `model:          ${currentProvider || "?"}/${currentModel || "?"}`,
         `traceId (current run): ${rootSpan?.traceId ?? "(none)"}`,
         `spans started/exported/dropped: ${tracer?.spansStarted ?? 0}/${tracer?.spansExported ?? 0}/${tracer?.spansDropped ?? 0}`,
+        `consecutive export failures: ${tracer?.consecutiveFailures ?? 0}`,
         `last export:    ${tracer?.lastExportAt ? new Date(tracer.lastExportAt).toISOString() : "never"}`,
         `last error:     ${tracer?.lastError ?? "none"}`,
       ];
+      if (endpointSource === "default") {
+        lines.push("warning:      no OTEL_EXPORTER_OTLP_ENDPOINT set — using the localhost default");
+      }
+      if (tracer && tracer.spansExported === 0 && tracer.spansDropped > 0) {
+        lines.push(`warning:      nothing has ever reached ${endpoint}`);
+      }
       const text = lines.join("\n");
       console.log(`\n[pi-signoz]\n${text}\n`); // visible in every mode
       if (ctx.hasUI) ctx.ui.notify(text, "info");
@@ -259,6 +330,7 @@ export default function piSigNozExtension(pi: ExtensionAPI): void {
   // ── session ──────────────────────────────────────────────────────────────
   pi.on("session_start", async (_event, ctx) => {
     cwd = ctx.cwd ?? cwd;
+    uiCtx = ctx;
     conversationId = safeSessionId(ctx);
     sessionFile = safeSessionFile(ctx);
     tracer.setSpanDefaults({ "gen_ai.conversation.id": conversationId });
@@ -268,7 +340,11 @@ export default function piSigNozExtension(pi: ExtensionAPI): void {
       currentProvider = String(model.provider ?? currentProvider);
       currentModel = model.id ?? currentModel;
     }
-    if (ctx.hasUI) ctx.ui.setStatus("pi-signoz", `signoz → ${endpoint.replace(/^https?:\/\//, "")}`);
+    if (endpointSource === "default") warnUnconfiguredEndpoint(ctx);
+    const host = endpoint.replace(/^https?:\/\//, "");
+    if (ctx.hasUI) {
+      ctx.ui.setStatus("pi-signoz", endpointSource === "default" ? `signoz ⚠ ${host} (no endpoint set)` : `signoz → ${host}`);
+    }
   });
 
   pi.on("session_shutdown", async () => {

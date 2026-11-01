@@ -205,6 +205,7 @@ function msg(e: unknown): string {
 export class Tracer {
   private readonly endpoint: string;
   private readonly headers: Record<string, string>;
+  private readonly serviceVersion: string;
   private readonly resourceAttrs: Array<{ key: string; value: unknown }>;
   private readonly spanDefaults: Record<string, AttrVal>;
   private readonly batchSize: number;
@@ -223,12 +224,15 @@ export class Tracer {
   spansStarted = 0;
   spansExported = 0;
   spansDropped = 0;
+  /** Batches that failed end-to-end since the last successful flush. */
+  consecutiveFailures = 0;
   lastError?: string;
   lastExportAt?: number;
 
   constructor(opts: TracerOptions) {
     this.endpoint = opts.endpoint;
     this.headers = opts.headers ?? {};
+    this.serviceVersion = opts.serviceVersion;
     this.batchSize = opts.batchSize ?? 64;
     this.flushIntervalMs = opts.flushIntervalMs ?? 5000;
     this.timeoutMs = opts.timeoutMs ?? 15_000;
@@ -239,7 +243,7 @@ export class Tracer {
     this.spanDefaults = opts.spanDefaults ?? {};
     this.resourceAttrs = Object.entries({
       "service.name": opts.serviceName,
-      "service.version": opts.serviceVersion,
+      "service.version": this.serviceVersion,
       "deployment.environment": opts.environment ?? "production",
       "host.name": opts.hostName ?? osHostname(),
       "telemetry.sdk.name": "pi-signoz",
@@ -314,7 +318,7 @@ export class Tracer {
               resource: { attributes: this.resourceAttrs },
               scopeSpans: [
                 {
-                  scope: { name: "pi-signoz", version: "0.1.0" },
+                  scope: { name: "pi-signoz", version: this.serviceVersion },
                   spans: batch.map((s) => s.toOtlp()),
                 },
               ],
@@ -326,12 +330,14 @@ export class Tracer {
           this.spansExported += batch.length;
           this.lastExportAt = Date.now();
           this.lastError = undefined;
+          this.consecutiveFailures = 0;
         } catch (e) {
           // Final, non-recoverable failure. Drop the batch to avoid unbounded
           // requeue growth (losing one batch under collector outage beats a
           // memory leak) and stop draining so a dead endpoint isn't hammered
           // on every accumulated span.
           this.spansDropped += batch.length;
+          this.consecutiveFailures++;
           this.recordError(e);
           break;
         }
