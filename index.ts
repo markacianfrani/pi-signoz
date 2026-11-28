@@ -212,7 +212,18 @@ export default function piSigNozExtension(pi: ExtensionAPI): void {
       (endpointSource === "default" ? " No OTEL_EXPORTER_OTLP_ENDPOINT is set." : "") +
       " See /signoz-status.";
     console.error(`\n[pi-signoz] ${message}\n`);
-    if (uiCtx?.hasUI) uiCtx.ui.notify(message, "error");
+    // uiCtx can go stale once the session it came from is replaced, reloaded,
+    // or torn down — merely reading it then throws. The toast is best-effort;
+    // the stderr line above already carries the signal, and escalation must
+    // never take the host down.
+    try {
+      if (uiCtx?.hasUI) uiCtx.ui.notify(message, "error");
+    } catch (e) {
+      // Stale ctx: the session this came from was replaced, reloaded, or torn
+      // down, so the toast is skipped. Say so — the failure line above still
+      // printed, and escalation must never take the host down.
+      console.error(`[pi-signoz] status toast skipped: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   /**

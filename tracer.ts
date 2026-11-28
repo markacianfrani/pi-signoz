@@ -342,6 +342,13 @@ export class Tracer {
           break;
         }
       }
+    } catch (e) {
+      // Telemetry must never throw at the host. flush() is invoked
+      // fire-and-forget from the interval timer and span-end paths, so any
+      // escaping error becomes an unhandled rejection that kills pi. Record
+      // it and return normally; the drain loop's own catch already handles
+      // export failures.
+      this.recordError(e);
     } finally {
       this.inflight = false;
       if (this.flushQueued) {
@@ -379,7 +386,18 @@ export class Tracer {
     if (!(same && recent)) {
       this.lastLoggedError = m;
       this.lastLoggedAt = now;
-      this.onError?.(e);
+      // onError must never take the host down: a throwing callback (e.g. a
+      // stale extension ctx in the escalator) would escape flush() as an
+      // unhandled rejection and kill pi. The failure is already recorded in
+      // lastError and consecutiveFailures.
+      try {
+        this.onError?.(e);
+      } catch (cbErr) {
+        // The error reporter itself failed. Report that on stderr instead of
+        // propagating — an escape here surfaces as an unhandled rejection
+        // from the flush timer and kills pi. stderr never reaches the model.
+        console.error(`[pi-signoz] onError callback failed: ${msg(cbErr)}`);
+      }
     }
   }
 }
